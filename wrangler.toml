@@ -1,0 +1,25 @@
+name = "alt-tokens"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = ["/api/*", "/webhook/*"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "alt-tokens-db"
+database_id = "560cb6ee-87f5-4a34-bbd0-f9268f4c9bd4"
+
+# Cancels P2P orders that were not paid within 30 minutes
+[triggers]
+crons = ["*/5 * * * *"]
+
+# Secrets (set with `wrangler secret put`):
+#   BOT_TOKEN       - from @BotFather
+#   ADMIN_CHAT_ID   - your Telegram user id (or admin group id)
+#   WEBHOOK_SECRET  - any long random string
+
+[vars]
+APP_URL = ""   # set to your Worker URL after first deploy, e.g. https://alt-tokens.you.workers.dev
