@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS users (
   banned INTEGER NOT NULL DEFAULT 0,
   fails INTEGER NOT NULL DEFAULT 0,
   locked_until INTEGER NOT NULL DEFAULT 0,
+  wallet_id TEXT UNIQUE,
   last_seen INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
 );
@@ -127,3 +128,14 @@ CREATE INDEX IF NOT EXISTS idx_notif_user ON notifications(user_id, id);
 CREATE INDEX IF NOT EXISTS idx_msg_order ON messages(order_id, id);
 CREATE INDEX IF NOT EXISTS idx_tickets_user ON tickets(user_id, status);
 CREATE INDEX IF NOT EXISTS idx_tmsg_ticket ON ticket_messages(ticket_id, id);
+
+CREATE TABLE IF NOT EXISTS transfers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  from_id INTEGER NOT NULL,
+  to_id INTEGER NOT NULL,
+  amount REAL NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_transfers_from ON transfers(from_id, id);
+CREATE INDEX IF NOT EXISTS idx_transfers_to ON transfers(to_id, id);

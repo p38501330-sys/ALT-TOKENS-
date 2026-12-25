@@ -149,6 +149,23 @@ async function resolveDispute(env, orderId, action) {
   return true;
 }
 
+/* ---------- wallet IDs and transfers ---------- */
+const WALLET_RE = /^[a-z0-9]{1,12}@alt$/;
+const normWallet = (v) => String(v || '').trim().toLowerCase().replace(/^alt:/, '');
+async function ensureWallet(env, u) {
+  if (u.wallet_id) return u.wallet_id;
+  const slug = String(u.name || '').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8) || 'user';
+  for (let i = 0; i < 12; i++) {
+    const id = `${slug}${1000 + Math.floor(Math.random() * 9000)}@alt`;
+    try {
+      await env.DB.prepare('UPDATE users SET wallet_id=? WHERE id=? AND wallet_id IS NULL').bind(id, u.id).run();
+      const row = await env.DB.prepare('SELECT wallet_id FROM users WHERE id=?').bind(u.id).first();
+      if (row && row.wallet_id) return row.wallet_id;
+    } catch { /* id already taken, try another */ }
+  }
+  return '';
+}
+
 /* ---------- worker entry ---------- */
 export default {
   async fetch(req, env, ctx) {
@@ -163,7 +180,12 @@ export default {
       console.error(e);
       return fail('Server error', 500);
     }
-    return env.ASSETS.fetch(req);
+    const res = await env.ASSETS.fetch(req);
+    // load the wallet feature script into the app page
+    if (typeof HTMLRewriter !== 'undefined' && (res.headers.get('content-type') || '').includes('text/html')) {
+      return new HTMLRewriter().on('body', { element(el) { el.append('<script src="/wallet.js"></script>', { html: true }); } }).transform(res);
+    }
+    return res;
   },
   async scheduled(_e, env) {
     await env.DB.prepare('DELETE FROM sessions WHERE expires_at<?').bind(now()).run();
@@ -238,7 +260,7 @@ async function handleApi(req, env, url) {
     const un = await env.DB.prepare(`SELECT COUNT(*) c FROM messages m JOIN orders o ON o.id=m.order_id
       WHERE (o.buyer_id=? OR o.seller_id=?) AND m.sender_id!=? AND m.id > COALESCE((SELECT last_id FROM chat_reads r WHERE r.order_id=o.id AND r.user_id=?),0)`).bind(me.id, me.id, me.id, me.id).first();
     return json({
-      user: { id: me.id, name: me.name, email: me.email, balance: me.balance, is_admin: admin },
+      user: { id: me.id, name: me.name, email: me.email, balance: me.balance, is_admin: admin, wallet_id: await ensureWallet(env, me) },
       price: Number(S.price), fee: Number(S.p2p_fee), min_deposit: Number(S.min_deposit),
       coin: S.deposit_coin || 'USDT', network: S.deposit_network || 'BEP20 (BSC)', deposit_open: !!S.deposit_address, unread: un.c,
     });
@@ -246,6 +268,48 @@ async function handleApi(req, env, url) {
   if (path === '/notifications' && m === 'GET') {
     const { results } = await env.DB.prepare('SELECT id,text,created_at FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 15').bind(me.id).all();
     return json({ notes: results });
+  }
+
+  /* --- wallet: send and receive ALT by wallet ID --- */
+  if (path === '/wallet/lookup' && m === 'GET') {
+    const id = normWallet(url.searchParams.get('id'));
+    if (!WALLET_RE.test(id)) return fail('That is not a valid ALT ID');
+    const t = await env.DB.prepare('SELECT id,name,banned FROM users WHERE wallet_id=?').bind(id).first();
+    if (!t || t.banned) return fail('No wallet found with this ID', 404);
+    return json({ id, name: t.name, self: t.id === me.id });
+  }
+  if (path === '/wallet/send' && m === 'POST') {
+    const b = await body();
+    const to = normWallet(b.to);
+    const amount = r6(Number(b.amount));
+    const note = String(b.note || '').trim().slice(0, 80);
+    if (!WALLET_RE.test(to)) return fail('Enter a valid ALT ID');
+    if (!(amount >= 0.0001) || amount > 1e9) return fail('Minimum transfer is 0.0001 ALT');
+    const t = await env.DB.prepare('SELECT id,name,banned FROM users WHERE wallet_id=?').bind(to).first();
+    if (!t || t.banned) return fail('No wallet found with this ID', 404);
+    if (t.id === me.id) return fail("You can't send ALT to yourself");
+    const recent = await env.DB.prepare('SELECT COUNT(*) c FROM transfers WHERE from_id=? AND created_at>?').bind(me.id, now() - 3600).first();
+    if (recent.c >= 30) return fail('Too many transfers this hour. Try again later.', 429);
+    const debit = await env.DB.prepare('UPDATE users SET balance=balance-? WHERE id=? AND balance>=?').bind(amount, me.id, amount).run();
+    if (!debit.meta.changes) return fail('Insufficient ALT balance');
+    try {
+      await env.DB.batch([
+        env.DB.prepare('UPDATE users SET balance=balance+? WHERE id=?').bind(amount, t.id),
+        env.DB.prepare('INSERT INTO transfers(from_id,to_id,amount,note,created_at) VALUES(?,?,?,?,?)').bind(me.id, t.id, amount, note, now()),
+      ]);
+    } catch (e) {
+      await env.DB.prepare('UPDATE users SET balance=balance+? WHERE id=?').bind(amount, me.id).run();
+      return fail('Transfer failed. Nothing was deducted.', 500);
+    }
+    await notify(env, t.id, `You received ${amount} ALT from ${me.name}.${note ? ' Note: ' + note : ''}`);
+    await notify(env, me.id, `You sent ${amount} ALT to ${t.name}.`);
+    return json({ ok: true, to: t.name });
+  }
+  if (path === '/wallet/history' && m === 'GET') {
+    const { results } = await env.DB.prepare(`SELECT x.id,x.amount,x.note,x.created_at,x.from_id,x.to_id,uf.name from_name,ut.name to_name
+      FROM transfers x JOIN users uf ON uf.id=x.from_id JOIN users ut ON ut.id=x.to_id
+      WHERE x.from_id=? OR x.to_id=? ORDER BY x.id DESC LIMIT 30`).bind(me.id, me.id).all();
+    return json({ transfers: results.map((x) => ({ id: x.id, amount: x.amount, note: x.note, created_at: x.created_at, dir: x.from_id === me.id ? 'out' : 'in', other: x.from_id === me.id ? x.to_name : x.from_name })) });
   }
 
   /* --- deposits --- */

@@ -6,6 +6,9 @@ import android.content.Intent;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
+import android.Manifest;
+import android.content.pm.PackageManager;
+import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -19,6 +22,7 @@ public class MainActivity extends Activity {
     private static final int PICK = 1;
     private WebView web;
     private ValueCallback<Uri[]> pending;
+    private PermissionRequest camReq;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -54,6 +58,19 @@ public class MainActivity extends Activity {
 
         web.setWebChromeClient(new WebChromeClient() {
             @Override
+            public void onPermissionRequest(final PermissionRequest r) {
+                runOnUiThread(() -> {
+                    if (!HOME.equals(r.getOrigin().toString().replaceAll("/$", ""))) { r.deny(); return; }
+                    if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                        r.grant(r.getResources());
+                    } else {
+                        camReq = r;
+                        requestPermissions(new String[]{Manifest.permission.CAMERA}, 2);
+                    }
+                });
+            }
+
+            @Override
             public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
                 if (pending != null) pending.onReceiveValue(null);
                 pending = cb;
@@ -77,6 +94,15 @@ public class MainActivity extends Activity {
             pending = null;
         } else {
             super.onActivityResult(req, res, data);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+        if (code == 2 && camReq != null) {
+            if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) camReq.grant(camReq.getResources());
+            else camReq.deny();
+            camReq = null;
         }
     }
 
