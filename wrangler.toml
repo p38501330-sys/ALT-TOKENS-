@@ -22,4 +22,4 @@ crons = ["*/5 * * * *"]
 #   WEBHOOK_SECRET  - any long random string
 
 [vars]
-APP_URL = ""   # set to your Worker URL after first deploy, e.g. https://alt-tokens.you.workers.dev
+APP_URL = "https://alt-tokens.alt-tokens.workers.dev"

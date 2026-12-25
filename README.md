@@ -1,10 +1,8 @@
 # Alt Tokens
 
-Buy ALT with USDT/USDC (manual admin verification) or trade it peer to peer with escrow, order chat, disputes and support tickets.
+Buy ALT with USDT/USDC (admin-verified) or trade it peer to peer with escrow, order chat, disputes and support tickets.
 
-- Stack: Cloudflare Worker + D1 + static assets. Telegram bot is admin-only.
-- Live: https://alt-tokens.alt-tokens.workers.dev
-- Admin: open the Admin tab (users, deposits, support/disputes, price, fee, coin, address, QR).
-- Secrets (Cloudflare): BOT_TOKEN, ADMIN_CHAT_ID, WEBHOOK_SECRET. Optional var ADMIN_EMAILS.
-- Setup: create a D1 database, run `schema.sql`, set the database_id in `wrangler.toml`, then `npx wrangler deploy`.
-- Bot commands: /help (admin chat only), /makeadmin email.
+- `src/`, `public/`, `schema.sql`, `wrangler.toml`: Cloudflare Worker + D1 web backend and UI (live at https://alt-tokens.alt-tokens.workers.dev)
+- `android/`: native Android app that wraps the live site (file picker for QR/screenshot upload included)
+- Releases: every push to `android/` builds `Alt-Tokens.apk` and publishes it under **Releases**
+- Telegram bot is admin-only. Secrets in Cloudflare: BOT_TOKEN, ADMIN_CHAT_ID, WEBHOOK_SECRET.
