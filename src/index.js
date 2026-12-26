@@ -221,7 +221,7 @@ export default {
     const res = await env.ASSETS.fetch(req);
     // load the wallet feature script into the app page
     if (typeof HTMLRewriter !== 'undefined' && (res.headers.get('content-type') || '').includes('text/html')) {
-      return new HTMLRewriter().on('body', { element(el) { el.append('<script src="/wallet.js"></script><script src="/pay.js"></script>', { html: true }); } }).transform(res);
+      return new HTMLRewriter().on('body', { element(el) { el.append('<script src="/wallet.js"></script><script src="/pay.js"></script><script src="/live.js"></script>', { html: true }); } }).transform(res);
     }
     return res;
   },
