@@ -82,7 +82,7 @@ const who = (u) => `${esc(u?.name || 'user')} (${esc(u?.email || '')}) #${u?.id}
 
 /* ---------- data helpers ---------- */
 async function getSettings(env, withQr = false) {
-  const { results } = await env.DB.prepare(withQr ? 'SELECT key,value FROM settings' : "SELECT key,value FROM settings WHERE key!='deposit_qr'").all();
+  const { results } = await env.DB.prepare(withQr ? 'SELECT key,value FROM settings' : "SELECT key,value FROM settings WHERE key NOT IN ('deposit_qr','upi_qr')").all();
   const s = {};
   for (const r of results) s[r.key] = r.value;
   return s;
@@ -188,7 +188,7 @@ async function settleGateway(env, dep) {
   const list = await rzp(env, S, 'GET', `/orders/${dep.gw_order}/payments`);
   const paid = (list.items || []).find((p) => p.status === 'captured' && p.amount >= Math.round(dep.inr * 100));
   if (!paid) return 'waiting';
-  const kind = paid.method === 'card' ? (paid.card && paid.card.type === 'credit' ? 'card_credit' : 'card_debit') : paid.method === 'netbanking' ? 'netbanking' : '';
+  const kind = paid.method === 'card' ? (paid.card && paid.card.type === 'credit' ? 'card_credit' : 'card_debit') : paid.method === 'netbanking' ? 'netbanking' : paid.method === 'upi' ? 'upi' : '';
   if (!kind || !pmOn(S, 'pm_' + kind)) {
     // the admin switched this method off: give the money back
     try { await rzp(env, S, 'POST', `/payments/${paid.id}/refund`, { amount: paid.amount }); } catch { /* admin can refund from the Razorpay dashboard */ }
@@ -359,10 +359,14 @@ async function handleApi(req, env, url) {
     if (ready && pmOn(S, 'pm_card_debit')) methods.push({ id: 'card_debit', label: 'Debit card', sub: 'Pay in INR, ALT is added instantly' });
     if (ready && pmOn(S, 'pm_card_credit')) methods.push({ id: 'card_credit', label: 'Credit card', sub: 'Pay in INR, ALT is added instantly' });
     if (ready && pmOn(S, 'pm_netbanking')) methods.push({ id: 'netbanking', label: 'Net banking', sub: 'Pay in INR from your bank, ALT is added instantly' });
+    if (ready && pmOn(S, 'pm_upi')) methods.push({ id: 'upi', label: 'UPI', sub: 'Pay with any UPI app, ALT is added instantly' });
+    const upiOn = pmOn(S, 'pm_upi_manual') && !!S.upi_id;
+    if (upiOn) methods.push({ id: 'upi_manual', label: 'UPI QR or ID', sub: 'Pay to our UPI ID and upload the screenshot' });
     const cdmOn = pmOn(S, 'pm_cdm') && !!S.cdm_acc_no;
     if (cdmOn) methods.push({ id: 'cdm', label: 'Cash deposit machine', sub: 'Deposit cash into our bank account and upload the slip' });
     return json({
       methods, price: Number(S.price), inr_rate: Number(S.inr_rate) || 90, min_inr: Number(S.min_inr) || 100, key: S.razorpay_key_id || '',
+      upi: upiOn ? { id: S.upi_id, name: S.upi_name || '', qr: S.upi_qr || '', note: S.upi_note || '' } : null,
       cdm: cdmOn ? { bank: S.cdm_bank || '', name: S.cdm_acc_name || '', number: S.cdm_acc_no || '', ifsc: S.cdm_ifsc || '', note: S.cdm_note || '' } : null,
     });
   }
@@ -370,7 +374,7 @@ async function handleApi(req, env, url) {
     const b = await body();
     const S = await getSettings(env);
     const kind = String(b.method || '');
-    if (!['card_debit', 'card_credit', 'netbanking'].includes(kind) || !gwReady(S, env) || !pmOn(S, 'pm_' + kind)) return fail('This payment method is not available right now');
+    if (!['card_debit', 'card_credit', 'netbanking', 'upi'].includes(kind) || !gwReady(S, env) || !pmOn(S, 'pm_' + kind)) return fail('This payment method is not available right now');
     const inr = Math.round(Number(b.inr) * 100) / 100;
     const minInr = Number(S.min_inr) || 100, rate = Number(S.inr_rate) || 0, price = Number(S.price);
     if (!(rate > 0) || !(price > 0)) return fail('Prices are not set yet. Please try later.');
@@ -393,6 +397,30 @@ async function handleApi(req, env, url) {
     let status;
     try { status = await settleGateway(env, dep); } catch (e) { return fail(e.message, 502); }
     return json({ status, alt: dep.alt });
+  }
+  if (path === '/pay/upi' && m === 'POST') {
+    const b = await body();
+    const S = await getSettings(env);
+    if (!pmOn(S, 'pm_upi_manual') || !S.upi_id) return fail('UPI is not available right now');
+    const inr = Math.round(Number(b.inr) * 100) / 100;
+    const minInr = Number(S.min_inr) || 100, rate = Number(S.inr_rate) || 0, price = Number(S.price);
+    if (!(rate > 0) || !(price > 0)) return fail('Prices are not set yet. Please try later.');
+    if (!(inr >= minInr) || inr > 10000000) return fail(`The minimum deposit is ₹${minInr}`);
+    const ref = String(b.ref || '').trim().slice(0, 60);
+    const proof = cleanImage(b.proof, 900000);
+    if (!proof) return fail('Upload a screenshot of your UPI payment');
+    const pend = await env.DB.prepare("SELECT COUNT(*) c FROM deposits WHERE user_id=? AND status='pending'").bind(me.id).first();
+    if (pend.c >= 3) return fail('You already have pending deposits. Please wait for verification.');
+    if (ref) {
+      const dup = await env.DB.prepare("SELECT id FROM deposits WHERE txhash=? AND status!='rejected'").bind(ref).first();
+      if (dup) return fail('This UPI reference was already submitted');
+    }
+    const usdt = r6(inr / rate), alt = r6(usdt / price);
+    const ins = await env.DB.prepare("INSERT INTO deposits(user_id,usdt,price,alt,txhash,proof,method,inr,created_at) VALUES(?,?,?,?,?,?,'upi',?,?)").bind(me.id, usdt, price, alt, ref || null, proof, inr, now()).run();
+    const id = ins.meta.last_row_id;
+    const cap = `<b>UPI payment #${id}</b>\nUser: ${who(me)}\nAmount: <b>₹${inr}</b> (about ${usdt} USDT)\nCredit: <b>${alt} ALT</b>\nUPI ref (UTR): <code>${esc(ref) || 'none'}</code>\nCheck your bank or UPI app before approving.`;
+    await sendProof(env, cap, { inline_keyboard: [[{ text: '✅ Approve', callback_data: `dep:ok:${id}` }, { text: '❌ Reject', callback_data: `dep:no:${id}` }]] }, proof);
+    return json({ ok: true, id, alt });
   }
   if (path === '/pay/cdm' && m === 'POST') {
     const b = await body();
@@ -756,7 +784,7 @@ async function adminApi(req, env, url, path, m, me) {
   if (path === '/pay-settings' && m === 'POST') {
     const b = await body();
     const txt = (v, n) => String(v ?? '').trim().slice(0, n);
-    for (const k of ['pm_crypto', 'pm_card_debit', 'pm_card_credit', 'pm_netbanking', 'pm_cdm']) if (k in b) await setSetting(env, k, b[k] ? '1' : '0');
+    for (const k of ['pm_crypto', 'pm_card_debit', 'pm_card_credit', 'pm_netbanking', 'pm_upi', 'pm_upi_manual', 'pm_cdm']) if (k in b) await setSetting(env, k, b[k] ? '1' : '0');
     const num = (v, lo, hi) => { const n = Number(v); return Number.isFinite(n) && n >= lo && n <= hi ? n : null; };
     if ('inr_rate' in b) { const n = num(b.inr_rate, 1, 100000); if (n === null) return fail('Enter how many rupees equal 1 USDT'); await setSetting(env, 'inr_rate', n); }
     if ('min_inr' in b) { const n = num(b.min_inr, 1, 1000000); if (n === null) return fail('Enter a valid minimum amount in rupees'); await setSetting(env, 'min_inr', n); }
@@ -765,7 +793,13 @@ async function adminApi(req, env, url, path, m, me) {
       if (v && !/^rzp_(test|live)_[A-Za-z0-9]+$/.test(v)) return fail('That is not a Razorpay key ID. It looks like rzp_live_xxxx');
       await setSetting(env, 'razorpay_key_id', v);
     }
-    for (const [k, n] of [['cdm_bank', 60], ['cdm_acc_name', 80], ['cdm_acc_no', 30], ['cdm_ifsc', 20], ['cdm_note', 200]]) if (k in b) await setSetting(env, k, txt(b[k], n));
+    if ('upi_id' in b) {
+      const v = txt(b.upi_id, 60).toLowerCase();
+      if (v && !/^[a-z0-9._-]{2,}@[a-z][a-z0-9]{1,}$/.test(v)) return fail('That is not a UPI ID. It looks like name@bank');
+      await setSetting(env, 'upi_id', v);
+    }
+    if ('upi_qr' in b) { const q = cleanImage(b.upi_qr); if (q === null) return fail('QR image is invalid or too large'); await setSetting(env, 'upi_qr', q); }
+    for (const [k, n] of [['upi_name', 80], ['upi_note', 200], ['cdm_bank', 60], ['cdm_acc_name', 80], ['cdm_acc_no', 30], ['cdm_ifsc', 20], ['cdm_note', 200]]) if (k in b) await setSetting(env, k, txt(b[k], n));
     return json({ ok: true });
   }
   if (path === '/settings' && m === 'GET') {
