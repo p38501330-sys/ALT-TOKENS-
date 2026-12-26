@@ -49,9 +49,14 @@ CREATE TABLE IF NOT EXISTS deposits (
   alt REAL NOT NULL,
   txhash TEXT,
   proof TEXT,                        -- payment screenshot (data URL)
-  status TEXT NOT NULL DEFAULT 'pending',  -- pending | approved | rejected
+  status TEXT NOT NULL DEFAULT 'pending',  -- pending | approved | rejected | awaiting (card payment not yet confirmed)
+  method TEXT NOT NULL DEFAULT 'crypto',   -- crypto | gateway | cdm
+  inr REAL,                          -- rupees paid (gateway and cdm)
+  gw_order TEXT,                     -- Razorpay order id
+  gw_payment TEXT,                   -- Razorpay payment id, unique so it can only credit once
   created_at INTEGER NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_dep_gwpay ON deposits(gw_payment);
 
 CREATE TABLE IF NOT EXISTS ads (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

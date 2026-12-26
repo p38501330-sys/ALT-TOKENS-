@@ -166,6 +166,44 @@ async function ensureWallet(env, u) {
   return '';
 }
 
+/* ---------- payment methods (admin can switch each on or off) ---------- */
+const pmOn = (S, k, def = false) => (S[k] === undefined || S[k] === '' ? def : S[k] === '1');
+const gwReady = (S, env) => !!(S.razorpay_key_id && env.RAZORPAY_KEY_SECRET);
+async function rzp(env, S, method, path, payload) {
+  const res = await fetch('https://api.razorpay.com/v1' + path, {
+    method,
+    headers: { authorization: 'Basic ' + btoa(`${S.razorpay_key_id}:${env.RAZORPAY_KEY_SECRET}`), 'content-type': 'application/json' },
+    body: payload ? JSON.stringify(payload) : undefined,
+  });
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error((d.error && d.error.description) || 'The payment gateway did not respond');
+  return d;
+}
+// Checks with Razorpay whether a gateway deposit was paid, and credits ALT once. Returns approved | rejected | waiting.
+async function settleGateway(env, dep) {
+  if (dep.status === 'approved') return 'approved';
+  if (dep.status !== 'awaiting') return 'rejected';
+  const S = await getSettings(env);
+  if (!gwReady(S, env) || !dep.gw_order) return 'waiting';
+  const list = await rzp(env, S, 'GET', `/orders/${dep.gw_order}/payments`);
+  const paid = (list.items || []).find((p) => p.status === 'captured' && p.amount >= Math.round(dep.inr * 100));
+  if (!paid) return 'waiting';
+  const kind = paid.method === 'card' ? (paid.card && paid.card.type === 'credit' ? 'card_credit' : 'card_debit') : paid.method === 'netbanking' ? 'netbanking' : '';
+  if (!kind || !pmOn(S, 'pm_' + kind)) {
+    // the admin switched this method off: give the money back
+    try { await rzp(env, S, 'POST', `/payments/${paid.id}/refund`, { amount: paid.amount }); } catch { /* admin can refund from the Razorpay dashboard */ }
+    const r = await env.DB.prepare("UPDATE deposits SET status='rejected', gw_payment=? WHERE id=? AND status='awaiting'").bind(paid.id, dep.id).run();
+    if (r.meta.changes) await notify(env, dep.user_id, `Deposit #${dep.id} could not be accepted because that payment method is switched off. Your money is being refunded.`);
+    return 'rejected';
+  }
+  const u = await env.DB.prepare("UPDATE deposits SET status='approved', gw_payment=? WHERE id=? AND status='awaiting'").bind(paid.id, dep.id).run();
+  if (!u.meta.changes) return 'approved';
+  await env.DB.prepare('UPDATE users SET balance=balance+? WHERE id=?').bind(dep.alt, dep.user_id).run();
+  await notify(env, dep.user_id, `Payment received. ${dep.alt} ALT was added to your wallet.`);
+  try { await say(env, env.ADMIN_CHAT_ID, `<b>Gateway payment</b> deposit #${dep.id}: ₹${dep.inr} paid by ${esc(kind)}. ${dep.alt} ALT credited automatically.`); } catch { /* ignore */ }
+  return 'approved';
+}
+
 /* ---------- worker entry ---------- */
 export default {
   async fetch(req, env, ctx) {
@@ -183,7 +221,7 @@ export default {
     const res = await env.ASSETS.fetch(req);
     // load the wallet feature script into the app page
     if (typeof HTMLRewriter !== 'undefined' && (res.headers.get('content-type') || '').includes('text/html')) {
-      return new HTMLRewriter().on('body', { element(el) { el.append('<script src="/wallet.js"></script>', { html: true }); } }).transform(res);
+      return new HTMLRewriter().on('body', { element(el) { el.append('<script src="/wallet.js"></script><script src="/pay.js"></script>', { html: true }); } }).transform(res);
     }
     return res;
   },
@@ -312,13 +350,85 @@ async function handleApi(req, env, url) {
     return json({ transfers: results.map((x) => ({ id: x.id, amount: x.amount, note: x.note, created_at: x.created_at, dir: x.from_id === me.id ? 'out' : 'in', other: x.from_id === me.id ? x.to_name : x.from_name })) });
   }
 
+  /* --- payment methods --- */
+  if (path === '/pay/methods' && m === 'GET') {
+    const S = await getSettings(env, true);
+    const ready = gwReady(S, env);
+    const methods = [];
+    if (pmOn(S, 'pm_crypto', true) && S.deposit_address) methods.push({ id: 'crypto', label: 'Crypto', sub: `${S.deposit_coin || 'USDT'} on ${S.deposit_network || 'BEP20 (BSC)'}` });
+    if (ready && pmOn(S, 'pm_card_debit')) methods.push({ id: 'card_debit', label: 'Debit card', sub: 'Pay in INR, ALT is added instantly' });
+    if (ready && pmOn(S, 'pm_card_credit')) methods.push({ id: 'card_credit', label: 'Credit card', sub: 'Pay in INR, ALT is added instantly' });
+    if (ready && pmOn(S, 'pm_netbanking')) methods.push({ id: 'netbanking', label: 'Net banking', sub: 'Pay in INR from your bank, ALT is added instantly' });
+    const cdmOn = pmOn(S, 'pm_cdm') && !!S.cdm_acc_no;
+    if (cdmOn) methods.push({ id: 'cdm', label: 'Cash deposit machine', sub: 'Deposit cash into our bank account and upload the slip' });
+    return json({
+      methods, price: Number(S.price), inr_rate: Number(S.inr_rate) || 90, min_inr: Number(S.min_inr) || 100, key: S.razorpay_key_id || '',
+      cdm: cdmOn ? { bank: S.cdm_bank || '', name: S.cdm_acc_name || '', number: S.cdm_acc_no || '', ifsc: S.cdm_ifsc || '', note: S.cdm_note || '' } : null,
+    });
+  }
+  if (path === '/pay/gateway/order' && m === 'POST') {
+    const b = await body();
+    const S = await getSettings(env);
+    const kind = String(b.method || '');
+    if (!['card_debit', 'card_credit', 'netbanking'].includes(kind) || !gwReady(S, env) || !pmOn(S, 'pm_' + kind)) return fail('This payment method is not available right now');
+    const inr = Math.round(Number(b.inr) * 100) / 100;
+    const minInr = Number(S.min_inr) || 100, rate = Number(S.inr_rate) || 0, price = Number(S.price);
+    if (!(rate > 0) || !(price > 0)) return fail('Prices are not set yet. Please try later.');
+    if (!(inr >= minInr) || inr > 500000) return fail(`Enter an amount between ₹${minInr} and ₹500000`);
+    const recent = await env.DB.prepare("SELECT COUNT(*) c FROM deposits WHERE user_id=? AND method='gateway' AND created_at>?").bind(me.id, now() - 3600).first();
+    if (recent.c >= 10) return fail('Too many payment attempts. Try again in a while.', 429);
+    const usdt = r6(inr / rate), alt = r6(usdt / price);
+    const ins = await env.DB.prepare("INSERT INTO deposits(user_id,usdt,price,alt,status,method,inr,created_at) VALUES(?,?,?,?,'awaiting','gateway',?,?)").bind(me.id, usdt, price, alt, inr, now()).run();
+    const id = ins.meta.last_row_id;
+    let order;
+    try { order = await rzp(env, S, 'POST', '/orders', { amount: Math.round(inr * 100), currency: 'INR', receipt: 'dep' + id, notes: { deposit: String(id), user: String(me.id) } }); }
+    catch (e) { await env.DB.prepare('DELETE FROM deposits WHERE id=?').bind(id).run(); return fail(e.message, 502); }
+    await env.DB.prepare('UPDATE deposits SET gw_order=? WHERE id=?').bind(order.id, id).run();
+    return json({ ok: true, id, order_id: order.id, amount: order.amount, key: S.razorpay_key_id, alt });
+  }
+  if (path === '/pay/gateway/verify' && m === 'POST') {
+    const b = await body();
+    const dep = await env.DB.prepare("SELECT * FROM deposits WHERE id=? AND user_id=? AND method='gateway'").bind(Number(b.id), me.id).first();
+    if (!dep) return fail('Payment not found', 404);
+    let status;
+    try { status = await settleGateway(env, dep); } catch (e) { return fail(e.message, 502); }
+    return json({ status, alt: dep.alt });
+  }
+  if (path === '/pay/cdm' && m === 'POST') {
+    const b = await body();
+    const S = await getSettings(env);
+    if (!pmOn(S, 'pm_cdm') || !S.cdm_acc_no) return fail('Cash deposit is not available right now');
+    const inr = Math.round(Number(b.inr) * 100) / 100;
+    const minInr = Number(S.min_inr) || 100, rate = Number(S.inr_rate) || 0, price = Number(S.price);
+    if (!(rate > 0) || !(price > 0)) return fail('Prices are not set yet. Please try later.');
+    if (!(inr >= minInr) || inr > 10000000) return fail(`The minimum deposit is ₹${minInr}`);
+    const ref = String(b.ref || '').trim().slice(0, 60);
+    const proof = cleanImage(b.proof, 900000);
+    if (!proof) return fail('Upload a clear photo of the deposit slip');
+    const pend = await env.DB.prepare("SELECT COUNT(*) c FROM deposits WHERE user_id=? AND status='pending'").bind(me.id).first();
+    if (pend.c >= 3) return fail('You already have pending deposits. Please wait for verification.');
+    if (ref) {
+      const dup = await env.DB.prepare("SELECT id FROM deposits WHERE txhash=? AND status!='rejected'").bind(ref).first();
+      if (dup) return fail('This slip number was already submitted');
+    }
+    const usdt = r6(inr / rate), alt = r6(usdt / price);
+    const ins = await env.DB.prepare("INSERT INTO deposits(user_id,usdt,price,alt,txhash,proof,method,inr,created_at) VALUES(?,?,?,?,?,?,'cdm',?,?)").bind(me.id, usdt, price, alt, ref || null, proof, inr, now()).run();
+    const id = ins.meta.last_row_id;
+    const cap = `<b>Cash deposit #${id}</b>\nUser: ${who(me)}\nAmount: <b>₹${inr}</b> (about ${usdt} USDT)\nCredit: <b>${alt} ALT</b>\nSlip no.: <code>${esc(ref) || 'none'}</code>\nCheck your bank account before approving.`;
+    await sendProof(env, cap, { inline_keyboard: [[{ text: '✅ Approve', callback_data: `dep:ok:${id}` }, { text: '❌ Reject', callback_data: `dep:no:${id}` }]] }, proof);
+    return json({ ok: true, id, alt });
+  }
+
   /* --- deposits --- */
   if (path === '/deposit/info' && m === 'GET') {
     const S = await getSettings(env, true);
     return json({ address: S.deposit_address || '', coin: S.deposit_coin || 'USDT', network: S.deposit_network || 'BEP20 (BSC)', qr: S.deposit_qr || '', min: Number(S.min_deposit), price: Number(S.price) });
   }
   if (path === '/deposits' && m === 'GET') {
-    const { results } = await env.DB.prepare('SELECT id,usdt,alt,price,status,created_at FROM deposits WHERE user_id=? ORDER BY id DESC LIMIT 30').bind(me.id).all();
+    // pay-by-card deposits that were paid but never confirmed in the app get settled here
+    const open = (await env.DB.prepare("SELECT * FROM deposits WHERE user_id=? AND status='awaiting' AND gw_order IS NOT NULL AND created_at>? ORDER BY id DESC LIMIT 3").bind(me.id, now() - 86400).all()).results;
+    for (const d of open) { try { await settleGateway(env, d); } catch { /* try again next time */ } }
+    const { results } = await env.DB.prepare("SELECT id,usdt,alt,price,status,created_at,method,inr FROM deposits WHERE user_id=? AND status!='awaiting' ORDER BY id DESC LIMIT 30").bind(me.id).all();
     return json({ deposits: results });
   }
   if (path === '/deposit' && m === 'POST') {
@@ -326,6 +436,7 @@ async function handleApi(req, env, url) {
     const S = await getSettings(env);
     const coin = S.deposit_coin || 'USDT';
     if (!S.deposit_address) return fail('Deposits are not open yet');
+    if (!pmOn(S, 'pm_crypto', true)) return fail('Crypto deposits are switched off right now');
     const amount = r6(Number(b.amount));
     const txhash = String(b.txhash || '').trim().slice(0, 120);
     const proof = cleanImage(b.proof, 900000);
@@ -582,8 +693,8 @@ async function adminApi(req, env, url, path, m, me) {
 
   if (path === '/deposits' && m === 'GET') {
     const st = url.searchParams.get('status') || 'pending';
-    const { results } = await env.DB.prepare(`SELECT d.id,d.user_id,d.usdt,d.price,d.alt,d.txhash,d.status,d.created_at,(d.proof IS NOT NULL AND d.proof!='') has_proof,u.email,u.name
-      FROM deposits d JOIN users u ON u.id=d.user_id WHERE (?='all' OR d.status=?) ORDER BY d.id DESC LIMIT 100`).bind(st, st).all();
+    const { results } = await env.DB.prepare(`SELECT d.id,d.user_id,d.usdt,d.price,d.alt,d.txhash,d.status,d.created_at,d.method,d.inr,(d.proof IS NOT NULL AND d.proof!='') has_proof,u.email,u.name
+      FROM deposits d JOIN users u ON u.id=d.user_id WHERE d.status!='awaiting' AND (?='all' OR d.status=?) ORDER BY d.id DESC LIMIT 100`).bind(st, st).all();
     return json({ deposits: results });
   }
   if ((mt = path.match(/^\/deposits\/(\d+)\/proof$/)) && m === 'GET') {
@@ -642,8 +753,23 @@ async function adminApi(req, env, url, path, m, me) {
     return (await resolveDispute(env, t.order_id, action)) ? json({ ok: true }) : fail('This order is not in dispute');
   }
 
+  if (path === '/pay-settings' && m === 'POST') {
+    const b = await body();
+    const txt = (v, n) => String(v ?? '').trim().slice(0, n);
+    for (const k of ['pm_crypto', 'pm_card_debit', 'pm_card_credit', 'pm_netbanking', 'pm_cdm']) if (k in b) await setSetting(env, k, b[k] ? '1' : '0');
+    const num = (v, lo, hi) => { const n = Number(v); return Number.isFinite(n) && n >= lo && n <= hi ? n : null; };
+    if ('inr_rate' in b) { const n = num(b.inr_rate, 1, 100000); if (n === null) return fail('Enter how many rupees equal 1 USDT'); await setSetting(env, 'inr_rate', n); }
+    if ('min_inr' in b) { const n = num(b.min_inr, 1, 1000000); if (n === null) return fail('Enter a valid minimum amount in rupees'); await setSetting(env, 'min_inr', n); }
+    if ('razorpay_key_id' in b) {
+      const v = txt(b.razorpay_key_id, 60);
+      if (v && !/^rzp_(test|live)_[A-Za-z0-9]+$/.test(v)) return fail('That is not a Razorpay key ID. It looks like rzp_live_xxxx');
+      await setSetting(env, 'razorpay_key_id', v);
+    }
+    for (const [k, n] of [['cdm_bank', 60], ['cdm_acc_name', 80], ['cdm_acc_no', 30], ['cdm_ifsc', 20], ['cdm_note', 200]]) if (k in b) await setSetting(env, k, txt(b[k], n));
+    return json({ ok: true });
+  }
   if (path === '/settings' && m === 'GET') {
-    return json({ settings: await getSettings(env, true) });
+    return json({ settings: { ...(await getSettings(env, true)), razorpay_secret_set: env.RAZORPAY_KEY_SECRET ? '1' : '' } });
   }
   if (path === '/settings' && m === 'POST') {
     const b = await body();
