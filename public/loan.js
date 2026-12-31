@@ -97,15 +97,21 @@
       <div class="row between" style="margin-top:14px;align-items:center;gap:12px"><div style="min-width:0"><b>Loans are open</b><div class="sub">Users see the Get a loan card when this is on</div></div><input type="checkbox" id="loan_on" aria-label="Loans are open" ${on ? 'checked' : ''} style="width:24px;height:24px;flex:none;padding:0"></div>
       <div class="row"><div style="flex:1"><label for="lRatio">Limit (% of wallet balance)</label><input id="lRatio" type="number" step="any" value="${v('loan_ratio', 50)}"></div><div style="flex:1"><label for="lCol">Held as security (% of loan)</label><input id="lCol" type="number" step="any" value="${v('loan_collateral', 100)}"></div></div>
       <div class="row"><div style="flex:1"><label for="lMin">Smallest loan (ALT)</label><input id="lMin" type="number" step="any" value="${v('loan_min', 1)}"></div><div style="flex:1"><label for="lMax">Largest loan (ALT)</label><input id="lMax" type="number" step="any" value="${v('loan_max', 1000)}"></div></div>
-      <label for="lPlansIn">Plans: EMIs and yearly interest %</label><input id="lPlansIn" value="${v('loan_plans', '3:10,6:12,12:14')}" placeholder="3:10,6:12,12:14" autocapitalize="none">
-      <div class="sub" style="margin-top:4px">3:10 means 3 EMIs at 10% a year. Separate plans with commas.</div>
+      <label>Repayment plans</label>
+      <div id="lPlanRows">${planRows(v('loan_plans', '3:10,6:12,12:14'))}</div>
+      <button class="btn sm" style="margin-top:8px" onclick="lPlanAdd()">Add plan</button>
+      <div class="sub" style="margin-top:6px">Each plan is a number of EMIs and the yearly interest for it. Longer plans can have higher interest.</div>
       <div class="row"><div style="flex:1"><label for="lDays">Days between EMIs</label><input id="lDays" type="number" value="${v('loan_period_days', 30)}"></div><div style="flex:1"><label for="lType">Interest type</label><select id="lType"><option value="reducing" ${s.loan_type !== 'flat' ? 'selected' : ''}>Reducing balance</option><option value="flat" ${s.loan_type === 'flat' ? 'selected' : ''}>Flat</option></select></div></div>
       <div class="row"><div style="flex:1"><label for="lLate">Late fee (% of EMI)</label><input id="lLate" type="number" step="any" value="${v('loan_late_fee', 2)}"></div><div style="flex:1"><label for="lGrace">Grace days before default</label><input id="lGrace" type="number" value="${v('loan_grace', 7)}"></div></div>
       <label for="lAppr">Approval</label><select id="lAppr"><option value="auto" ${s.loan_approval !== 'manual' ? 'selected' : ''}>Instant, no approval needed</option><option value="manual" ${s.loan_approval === 'manual' ? 'selected' : ''}>I approve each loan</option></select>
       <div class="row" style="margin-top:14px"><button class="btn" onclick="adminLoans()">View loans</button><button class="btn gold" onclick="saveLoan()">Save loan settings</button></div></div>`;
   };
+  const planRow = (n, r) => `<div class="row lpr" style="align-items:flex-end;margin-top:8px"><div style="flex:1"><label>EMIs</label><input class="lpn" type="number" min="1" max="120" value="${esc(n)}" placeholder="3"></div><div style="flex:1"><label>Interest % a year</label><input class="lpi" type="number" step="any" min="0" value="${esc(r)}" placeholder="10"></div><button class="btn sm red" onclick="this.closest('.lpr').remove()" aria-label="Remove plan">Remove</button></div>`;
+  const planRows = (str) => String(str).split(',').map((x) => x.trim().split(':')).filter((x) => x[0]).map(([n, r]) => planRow(n, r || 0)).join('');
+  window.lPlanAdd = () => $('#lPlanRows').insertAdjacentHTML('beforeend', planRow('', ''));
+  const plansValue = () => [...document.querySelectorAll('#lPlanRows .lpr')].map((r) => [r.querySelector('.lpn').value.trim(), r.querySelector('.lpi').value.trim()]).filter(([n, i]) => n !== '' && i !== '').map(([n, i]) => n + ':' + i).join(',');
   window.saveLoan = () => act(async () => {
-    await post('/admin/loan-settings', { loan_on: $('#loan_on').checked, loan_ratio: $('#lRatio').value, loan_collateral: $('#lCol').value, loan_min: $('#lMin').value, loan_max: $('#lMax').value, loan_plans: $('#lPlansIn').value,
+    await post('/admin/loan-settings', { loan_on: $('#loan_on').checked, loan_ratio: $('#lRatio').value, loan_collateral: $('#lCol').value, loan_min: $('#lMin').value, loan_max: $('#lMax').value, loan_plans: plansValue(),
       loan_period_days: $('#lDays').value, loan_type: $('#lType').value, loan_late_fee: $('#lLate').value, loan_grace: $('#lGrace').value, loan_approval: $('#lAppr').value });
     await load(false); S.tab = 'admin'; adminRefresh();
   }, 'Loan settings saved');
