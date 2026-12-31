@@ -204,6 +204,87 @@ async function settleGateway(env, dep) {
   return 'approved';
 }
 
+/* ---------- loans against the wallet balance ---------- */
+const sNum = (S, k, d) => (S[k] === undefined || S[k] === '' ? d : Number(S[k]));
+const loanPlans = (S) => String(S.loan_plans || '3:10,6:12,12:14').split(',').map((x) => x.trim().split(':')).map(([n, r]) => ({ periods: Math.floor(Number(n)), rate: Number(r) })).filter((p) => p.periods >= 1 && p.periods <= 120 && Number.isFinite(p.rate) && p.rate >= 0 && p.rate <= 200);
+function loanCalc(P, rate, n, days, type) {
+  const r = (rate / 100) * (days / 365);
+  let emi;
+  if (type === 'flat') emi = (P * (1 + (rate / 100) * ((n * days) / 365))) / n;
+  else emi = r === 0 ? P / n : (P * r * Math.pow(1 + r, n)) / (Math.pow(1 + r, n) - 1);
+  emi = r6(emi);
+  return { emi, total: r6(emi * n), interest: r6(emi * n - P) };
+}
+// principal still owed after the EMIs paid so far
+function loanOutstanding(l) {
+  const k = l.paid_count, n = l.periods;
+  if (k >= n) return 0;
+  const r = (l.rate / 100) * (l.period_days / 365);
+  if (l.type === 'flat' || r === 0) return r6((l.principal * (n - k)) / n);
+  const g = Math.pow(1 + r, k);
+  return Math.max(0, r6(l.principal * g - (l.emi * (g - 1)) / r));
+}
+const loanView = (l) => ({ ...l, outstanding: loanOutstanding(l), due_now: r6(l.emi + l.late_fees), foreclose: r6(loanOutstanding(l) + l.late_fees) });
+async function startLoan(env, id) {
+  const l = await env.DB.prepare('SELECT * FROM loans WHERE id=?').bind(id).first();
+  if (!l) return 'missing';
+  const claim = await env.DB.prepare("UPDATE loans SET status='active', approved_at=?, next_due=? WHERE id=? AND status='pending'").bind(now(), now() + l.period_days * 86400, id).run();
+  if (!claim.meta.changes) return 'done';
+  const mv = await env.DB.prepare('UPDATE users SET balance=balance-?+? WHERE id=? AND balance>=?').bind(l.collateral, l.principal, l.user_id, l.collateral).run();
+  if (!mv.meta.changes) {
+    await env.DB.prepare("UPDATE loans SET status='rejected', closed_at=? WHERE id=?").bind(now(), id).run();
+    await notify(env, l.user_id, `Loan #${id} could not start because your wallet no longer has enough ALT for the loan security.`);
+    return 'balance';
+  }
+  const due = new Date((now() + l.period_days * 86400) * 1000).toISOString().slice(0, 10);
+  await notify(env, l.user_id, `Loan #${id} is active. ${l.principal} ALT was added to your wallet${l.collateral > 0 ? ` and ${l.collateral} ALT is held as security until you repay` : ''}. Your first EMI of ${l.emi} ALT is due on ${due}.`);
+  return 'ok';
+}
+async function loanPay(env, l, mode) {
+  if (l.status !== 'active') return 'closed';
+  const amount = r6((mode === 'full' ? loanOutstanding(l) : l.emi) + l.late_fees);
+  const count = mode === 'full' ? l.periods : l.paid_count + 1;
+  const done = count >= l.periods;
+  const d = await env.DB.prepare('UPDATE users SET balance=balance-? WHERE id=? AND balance>=?').bind(amount, l.user_id, amount).run();
+  if (!d.meta.changes) return 'insufficient';
+  const u = await env.DB.prepare("UPDATE loans SET paid_count=?, paid=paid+?, late_fees=0, late_for=0, next_due=?, status=?, closed_at=? WHERE id=? AND status='active' AND paid_count=?")
+    .bind(count, amount, l.next_due + l.period_days * 86400, done ? 'closed' : 'active', done ? now() : null, l.id, l.paid_count).run();
+  if (!u.meta.changes) { await env.DB.prepare('UPDATE users SET balance=balance+? WHERE id=?').bind(amount, l.user_id).run(); return 'busy'; }
+  await env.DB.prepare('INSERT INTO loan_payments(loan_id,amount,kind,created_at) VALUES(?,?,?,?)').bind(l.id, amount, mode === 'full' ? 'full' : 'emi', now()).run();
+  if (done) {
+    if (l.collateral > 0) await env.DB.prepare('UPDATE users SET balance=balance+? WHERE id=?').bind(l.collateral, l.user_id).run();
+    await notify(env, l.user_id, `Loan #${l.id} is fully repaid.${l.collateral > 0 ? ` Your ${l.collateral} ALT security was returned to your wallet.` : ''}`);
+  }
+  return 'ok';
+}
+async function loanDefault(env, l) {
+  const claim = await env.DB.prepare("UPDATE loans SET status='defaulted', closed_at=? WHERE id=? AND status='active'").bind(now(), l.id).run();
+  if (!claim.meta.changes) return;
+  const owed = r6(loanOutstanding(l) + l.late_fees);
+  const seized = r6(Math.min(l.collateral, owed));
+  const back = r6(l.collateral - seized);
+  if (back > 0) await env.DB.prepare('UPDATE users SET balance=balance+? WHERE id=?').bind(back, l.user_id).run();
+  await env.DB.prepare('UPDATE loans SET seized=? WHERE id=?').bind(seized, l.id).run();
+  await notify(env, l.user_id, `Loan #${l.id} was closed as unpaid. ${seized} ALT of your security was used to cover it${back > 0 ? ` and ${back} ALT was returned` : ''}.`);
+  try { await say(env, env.ADMIN_CHAT_ID, `<b>Loan #${l.id} defaulted.</b> Owed ${owed} ALT, security used ${seized} ALT${seized < owed ? `, shortfall ${r6(owed - seized)} ALT` : ''}.`); } catch { /* ignore */ }
+}
+async function loanCron(env) {
+  const S = await getSettings(env);
+  const lateFee = sNum(S, 'loan_late_fee', 2), grace = sNum(S, 'loan_grace', 7);
+  const { results } = await env.DB.prepare("SELECT * FROM loans WHERE status='active' AND next_due<=? ORDER BY id LIMIT 50").bind(now()).all();
+  for (const l of results) {
+    const r = await loanPay(env, l, 'emi');
+    if (r === 'ok') { await notify(env, l.user_id, `EMI ${l.paid_count + 1} of ${l.periods} for loan #${l.id} (${r6(l.emi + l.late_fees)} ALT) was paid from your wallet.`); continue; }
+    if (r !== 'insufficient') continue;
+    if (l.late_for !== l.next_due) {
+      const fee = r6((l.emi * lateFee) / 100);
+      await env.DB.prepare('UPDATE loans SET late_fees=late_fees+?, late_for=? WHERE id=?').bind(fee, l.next_due, l.id).run();
+      await notify(env, l.user_id, `Your EMI of ${l.emi} ALT for loan #${l.id} is overdue. Add ALT to your wallet. A late fee of ${fee} ALT was added.`);
+    }
+    if (now() > l.next_due + grace * 86400) await loanDefault(env, l);
+  }
+}
+
 /* ---------- worker entry ---------- */
 export default {
   async fetch(req, env, ctx) {
@@ -221,12 +302,13 @@ export default {
     const res = await env.ASSETS.fetch(req);
     // load the wallet feature script into the app page
     if (typeof HTMLRewriter !== 'undefined' && (res.headers.get('content-type') || '').includes('text/html')) {
-      return new HTMLRewriter().on('body', { element(el) { el.append('<script src="/wallet.js"></script><script src="/pay.js"></script><script src="/live.js"></script>', { html: true }); } }).transform(res);
+      return new HTMLRewriter().on('body', { element(el) { el.append('<script src="/wallet.js"></script><script src="/pay.js"></script><script src="/live.js"></script><script src="/loan.js"></script>', { html: true }); } }).transform(res);
     }
     return res;
   },
   async scheduled(_e, env) {
     await env.DB.prepare('DELETE FROM sessions WHERE expires_at<?').bind(now()).run();
+    try { await loanCron(env); } catch { /* retried in 5 minutes */ }
     const { results } = await env.DB.prepare("SELECT id FROM orders WHERE status='pending' AND created_at<?").bind(now() - ORDER_TTL).all();
     for (const r of results) {
       const o = await cancelOrder(env, r.id);
@@ -445,6 +527,55 @@ async function handleApi(req, env, url) {
     const cap = `<b>Cash deposit #${id}</b>\nUser: ${who(me)}\nAmount: <b>₹${inr}</b> (about ${usdt} USDT)\nCredit: <b>${alt} ALT</b>\nSlip no.: <code>${esc(ref) || 'none'}</code>\nCheck your bank account before approving.`;
     await sendProof(env, cap, { inline_keyboard: [[{ text: '✅ Approve', callback_data: `dep:ok:${id}` }, { text: '❌ Reject', callback_data: `dep:no:${id}` }]] }, proof);
     return json({ ok: true, id, alt });
+  }
+
+  /* --- loans --- */
+  if (path === '/loan/info' && m === 'GET') {
+    const S = await getSettings(env);
+    const ratio = sNum(S, 'loan_ratio', 50), max = sNum(S, 'loan_max', 1000);
+    const { results } = await env.DB.prepare('SELECT * FROM loans WHERE user_id=? ORDER BY id DESC LIMIT 10').bind(me.id).all();
+    return json({
+      enabled: pmOn(S, 'loan_on'), plans: loanPlans(S), type: S.loan_type === 'flat' ? 'flat' : 'reducing', period_days: sNum(S, 'loan_period_days', 30),
+      ratio, collateral_pct: sNum(S, 'loan_collateral', 100), min: sNum(S, 'loan_min', 1), max, late_fee: sNum(S, 'loan_late_fee', 2), grace: sNum(S, 'loan_grace', 7),
+      approval: S.loan_approval === 'manual' ? 'manual' : 'auto', eligible: Math.max(0, Math.min(max, r6((me.balance * ratio) / 100))), loans: results.map(loanView),
+    });
+  }
+  if (path === '/loan/apply' && m === 'POST') {
+    const b = await body();
+    const S = await getSettings(env);
+    if (!pmOn(S, 'loan_on')) return fail('Loans are not available right now');
+    const plan = loanPlans(S).find((p) => p.periods === Number(b.periods));
+    if (!plan) return fail('Choose a repayment plan');
+    const amount = r6(Number(b.amount));
+    const ratio = sNum(S, 'loan_ratio', 50), min = sNum(S, 'loan_min', 1), max = sNum(S, 'loan_max', 1000);
+    const eligible = Math.min(max, r6((me.balance * ratio) / 100));
+    if (!(amount >= min)) return fail(`The minimum loan is ${min} ALT`);
+    if (amount > eligible) return fail(`You can borrow up to ${eligible} ALT with your wallet balance`);
+    const open = await env.DB.prepare("SELECT COUNT(*) c FROM loans WHERE user_id=? AND status IN ('pending','active')").bind(me.id).first();
+    if (open.c > 0) return fail('You already have a loan. Repay it before taking a new one.');
+    const type = S.loan_type === 'flat' ? 'flat' : 'reducing', days = sNum(S, 'loan_period_days', 30);
+    const c = loanCalc(amount, plan.rate, plan.periods, days, type);
+    const collateral = r6((amount * sNum(S, 'loan_collateral', 100)) / 100);
+    if (me.balance < collateral) return fail('Not enough ALT in your wallet to cover the loan security');
+    const ins = await env.DB.prepare("INSERT INTO loans(user_id,principal,collateral,rate,periods,period_days,type,emi,total,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,'pending',?)")
+      .bind(me.id, amount, collateral, plan.rate, plan.periods, days, type, c.emi, c.total, now()).run();
+    const id = ins.meta.last_row_id;
+    if (S.loan_approval === 'manual') {
+      try { await say(env, env.ADMIN_CHAT_ID, `<b>Loan request #${id}</b>\nUser: ${who(me)}\nAmount: <b>${amount} ALT</b> for ${plan.periods} EMIs at ${plan.rate}% a year\nEMI: ${c.emi} ALT, total ${c.total} ALT\nSecurity held: ${collateral} ALT`, { reply_markup: { inline_keyboard: [[{ text: '✅ Approve', callback_data: `loan:ok:${id}` }, { text: '❌ Reject', callback_data: `loan:no:${id}` }]] } }); } catch { /* ignore */ }
+      return json({ ok: true, status: 'pending', id, emi: c.emi });
+    }
+    const r = await startLoan(env, id);
+    if (r !== 'ok') return fail('The loan could not start. Check your wallet balance and try again.');
+    return json({ ok: true, status: 'active', id, emi: c.emi });
+  }
+  if (path === '/loan/pay' && m === 'POST') {
+    const b = await body();
+    const l = await env.DB.prepare('SELECT * FROM loans WHERE id=? AND user_id=?').bind(Number(b.id), me.id).first();
+    if (!l || l.status !== 'active') return fail('Loan not found', 404);
+    const r = await loanPay(env, l, b.mode === 'full' ? 'full' : 'emi');
+    if (r === 'insufficient') return fail('You do not have enough ALT in your wallet for this payment');
+    if (r !== 'ok') return fail('This loan changed. Please refresh and try again.');
+    return json({ ok: true });
   }
 
   /* --- deposits --- */
@@ -802,6 +933,41 @@ async function adminApi(req, env, url, path, m, me) {
     for (const [k, n] of [['upi_name', 80], ['upi_note', 200], ['cdm_bank', 60], ['cdm_acc_name', 80], ['cdm_acc_no', 30], ['cdm_ifsc', 20], ['cdm_note', 200]]) if (k in b) await setSetting(env, k, txt(b[k], n));
     return json({ ok: true });
   }
+  if (path === '/loans' && m === 'GET') {
+    const st = url.searchParams.get('status') || 'pending';
+    const { results } = await env.DB.prepare(`SELECT l.*,u.email,u.name FROM loans l JOIN users u ON u.id=l.user_id WHERE (?='all' OR l.status=?) ORDER BY l.id DESC LIMIT 100`).bind(st, st).all();
+    return json({ loans: results.map(loanView) });
+  }
+  if ((mt = path.match(/^\/loans\/(\d+)\/(approve|reject)$/)) && m === 'POST') {
+    const id = Number(mt[1]);
+    if (mt[2] === 'approve') {
+      const r = await startLoan(env, id);
+      return r === 'ok' ? json({ ok: true }) : fail(r === 'missing' ? 'Loan not found' : r === 'balance' ? 'The borrower no longer has enough ALT for the security' : 'This loan was already reviewed');
+    }
+    const l = await one('SELECT * FROM loans WHERE id=?', id);
+    if (!l) return fail('Loan not found', 404);
+    const u = await env.DB.prepare("UPDATE loans SET status='rejected', closed_at=? WHERE id=? AND status='pending'").bind(now(), id).run();
+    if (!u.meta.changes) return fail('This loan was already reviewed');
+    await notify(env, l.user_id, `Loan request #${id} was not approved.`);
+    return json({ ok: true });
+  }
+  if (path === '/loan-settings' && m === 'POST') {
+    const b = await body();
+    const num = (v, lo, hi) => { const n = Number(v); return Number.isFinite(n) && n >= lo && n <= hi ? n : null; };
+    const checks = [['loan_ratio', 1, 100, 'Loan limit must be between 1 and 100 percent of the wallet balance'], ['loan_collateral', 0, 200, 'Security must be between 0 and 200 percent of the loan'],
+      ['loan_min', 0.0001, 1e9, 'Enter a valid minimum loan'], ['loan_max', 0.0001, 1e9, 'Enter a valid maximum loan'], ['loan_period_days', 1, 365, 'Days between EMIs must be 1 to 365'],
+      ['loan_late_fee', 0, 100, 'Late fee must be between 0 and 100 percent'], ['loan_grace', 0, 90, 'Grace days must be 0 to 90']];
+    for (const [k, lo, hi, msg] of checks) if (k in b) { const n = num(b[k], lo, hi); if (n === null) return fail(msg); await setSetting(env, k, n); }
+    if ('loan_on' in b) await setSetting(env, 'loan_on', b.loan_on ? '1' : '0');
+    if ('loan_type' in b) await setSetting(env, 'loan_type', b.loan_type === 'flat' ? 'flat' : 'reducing');
+    if ('loan_approval' in b) await setSetting(env, 'loan_approval', b.loan_approval === 'manual' ? 'manual' : 'auto');
+    if ('loan_plans' in b) {
+      const v = String(b.loan_plans).replace(/\s+/g, '');
+      if (!/^\d{1,3}:\d{1,3}(\.\d+)?(,\d{1,3}:\d{1,3}(\.\d+)?)*$/.test(v) || !loanPlans({ loan_plans: v }).length) return fail('Write plans like 3:10,6:12,12:14 (EMIs, then yearly interest percent)');
+      await setSetting(env, 'loan_plans', v);
+    }
+    return json({ ok: true });
+  }
   if (path === '/settings' && m === 'GET') {
     return json({ settings: { ...(await getSettings(env, true)), razorpay_secret_set: env.RAZORPAY_KEY_SECRET ? '1' : '' } });
   }
@@ -926,6 +1092,21 @@ async function handleCallback(cb, env) {
     if (r === 'done') return answer('Already reviewed');
     await mark(act === 'ok' ? '✅ Approved' : '❌ Rejected');
     return answer('Done');
+  }
+  if (kind === 'loan') {
+    if (act === 'ok') {
+      const r = await startLoan(env, id);
+      if (r === 'missing') return answer('Loan not found');
+      if (r === 'done') return answer('Already reviewed');
+      if (r === 'balance') { await mark('⚠️ Borrower balance too low'); return answer('Balance too low'); }
+      await mark('✅ Approved'); return answer('Done');
+    }
+    const l = await env.DB.prepare('SELECT * FROM loans WHERE id=?').bind(id).first();
+    if (!l) return answer('Loan not found');
+    const u = await env.DB.prepare("UPDATE loans SET status='rejected', closed_at=? WHERE id=? AND status='pending'").bind(now(), id).run();
+    if (!u.meta.changes) return answer('Already reviewed');
+    await notify(env, l.user_id, `Loan request #${id} was not approved.`);
+    await mark('❌ Rejected'); return answer('Done');
   }
   if (kind === 'res') {
     const ok = await resolveDispute(env, id, act === 'rel' ? 'release' : 'refund');

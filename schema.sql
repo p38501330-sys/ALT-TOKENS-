@@ -144,3 +144,35 @@ CREATE TABLE IF NOT EXISTS transfers (
 );
 CREATE INDEX IF NOT EXISTS idx_transfers_from ON transfers(from_id, id);
 CREATE INDEX IF NOT EXISTS idx_transfers_to ON transfers(to_id, id);
+
+CREATE TABLE IF NOT EXISTS loans (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL,
+  principal REAL NOT NULL,
+  collateral REAL NOT NULL DEFAULT 0,   -- ALT held from the borrower's wallet until the loan is repaid
+  rate REAL NOT NULL,                   -- yearly interest percent
+  periods INTEGER NOT NULL,             -- number of EMIs
+  period_days INTEGER NOT NULL,         -- days between EMIs
+  type TEXT NOT NULL DEFAULT 'reducing',
+  emi REAL NOT NULL,
+  total REAL NOT NULL,
+  paid REAL NOT NULL DEFAULT 0,
+  paid_count INTEGER NOT NULL DEFAULT 0,
+  late_fees REAL NOT NULL DEFAULT 0,
+  late_for INTEGER NOT NULL DEFAULT 0,
+  seized REAL NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'pending',  -- pending | active | closed | rejected | defaulted
+  next_due INTEGER,
+  created_at INTEGER NOT NULL,
+  approved_at INTEGER,
+  closed_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_loans_user ON loans(user_id, status);
+CREATE INDEX IF NOT EXISTS idx_loans_due ON loans(status, next_due);
+CREATE TABLE IF NOT EXISTS loan_payments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  loan_id INTEGER NOT NULL,
+  amount REAL NOT NULL,
+  kind TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
